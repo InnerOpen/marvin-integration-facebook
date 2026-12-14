@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import ClassVar
 from urllib.parse import quote, urlencode
 
@@ -36,6 +37,7 @@ from marvin_integration_sdk import (
     WorkflowRecipe,
     register_provider,
 )
+from marvin_integration_sdk.social import flag, parse_timestamp, social_action
 
 from .content import CONTENT
 from .engagement import DEFAULT_LIMIT, KIND_COMMENT, KIND_MENTION, KIND_REPLY, KINDS, NETWORK, decode_cursor, page_after, to_item
@@ -101,36 +103,7 @@ def _refuse(message: str) -> IntegrationError:
     return IntegrationError(message, code=CODE_UNSUPPORTED)
 
 
-def _parse_ts(value: str | None) -> datetime | None:
-    # Graph timestamps look like "2026-09-24T18:03:11+0000": not quite ISO 8601 for fromisoformat.
-    if not value:
-        return None
-    try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
-    except ValueError:
-        try:
-            return datetime.fromisoformat(value)
-        except ValueError:
-            return None
-
-
-_YES = ("true", "1", "yes", "y", "on")
-_NO = ("false", "0", "no", "n", "off")
-
-
-def _flag(value, default: bool) -> bool:
-    """A yes/no argument. Workflow templates can hand over "false" as text, which bool() would read as true. Blank is "not
-    given" (``default``); any other word is refused, since guessing wrong can make a private message public."""
-    if value is None:
-        return default
-    if isinstance(value, str):
-        word = value.strip().lower()
-        if not word:
-            return default
-        if word in _YES or word in _NO:
-            return word in _YES
-        raise _refuse(f"{value!r} is not yes or no.")
-    return bool(value)
+_flag = partial(flag, refuse=_refuse)
 
 
 def _with_link(text: str, link: str) -> str:
@@ -258,46 +231,22 @@ class FacebookProvider(IntegrationProvider):
     }
 
     actions = (
-        ProviderAction(
-            key="post",
+        social_action(
+            "post",
+            network=NETWORK,
             label="Post to the Facebook Page",
             description=(
                 "Marvin's shared social post: text (and a link) as a feed post, one image as a photo post with the text as its "
                 "caption, several images as one feed post with all the photos attached."
             ),
-            capability="social.post",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "The post's message (or the photo's caption)."},
-                    "images": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": MAX_IMAGES,
-                        "description": "0–10 public https image URLs; Facebook fetches them. None makes a text post.",
-                    },
-                    "alt": {"type": "array", "items": {"type": "string"}, "description": "Alt text, one per image, in order."},
-                    "link": {
-                        "type": "string",
-                        "description": "A URL to attach to a text post (Facebook shows a link preview); with images it is added to the text.",
-                    },
-                    "dry_run": {"type": "boolean", "default": False, "description": "Report what would be posted without calling Facebook."},
-                },
-                "required": ["text"],
-                "additionalProperties": False,
+            inputs={
+                "text": {"description": "The post's message (or the photo's caption)."},
+                "images": {"maxItems": MAX_IMAGES, "description": "0–10 public https image URLs; Facebook fetches them. None makes a text post."},
+                "alt": {"description": "Alt text, one per image, in order."},
+                "link": {"description": "A URL to attach to a text post (Facebook shows a link preview); with images it is added to the text."},
+                "dry_run": {"description": "Report what would be posted without calling Facebook."},
             },
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "posted": {"type": "boolean"},
-                    "post_id": {"type": ["string", "null"]},
-                    "url": {"type": ["string", "null"], "description": "The post's permalink."},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_post": {"type": "object", "description": "A dry run only: what would be sent."},
-                },
-            },
-            cost_hint="free",
-            requires_approval=True,
+            outputs={"url": {"description": "The post's permalink."}, "would_post": {"description": "A dry run only: what would be sent."}},
         ),
         ProviderAction(
             key="list_recent_posts",
@@ -310,201 +259,82 @@ class FacebookProvider(IntegrationProvider):
             },
             cost_hint="free",
         ),
-        ProviderAction(
-            key="comments",
+        social_action(
+            "comments",
+            network=NETWORK,
             label="Read comments and replies",
             description=(
                 "Marvin's shared social comments read: new comments and replies on your Page's recent posts since a cursor, oldest first. "
                 "Pass back the cursor from the last call as `since`."
             ),
-            capability="social.comments",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "since": {"type": "string", "description": "The cursor this action returned last time (opaque); omit on the first call."},
-                    "limit": {"type": "integer", "default": DEFAULT_LIMIT, "minimum": 1},
-                    "kinds": {
-                        "type": "array",
-                        "items": {"type": "string", "enum": list(KINDS)},
-                        "description": "comment, reply, mention. Facebook reports Page tags only by webhook, so that kind returns nothing.",
-                    },
-                },
-                "additionalProperties": False,
-            },
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string"},
-                                "kind": {"type": "string", "enum": [KIND_COMMENT, KIND_REPLY, KIND_MENTION]},
-                                "post_id": {"type": "string"},
-                                "post_url": {"type": ["string", "null"]},
-                                "author": {
-                                    "type": "object",
-                                    "properties": {"id": {"type": "string"}, "handle": {"type": "string"}, "name": {"type": "string"}},
-                                },
-                                "text": {"type": "string"},
-                                "created_at": {"type": "string", "description": "ISO 8601, UTC."},
-                                "url": {"type": ["string", "null"]},
-                                "network": {"type": "string", "const": NETWORK},
-                            },
-                        },
-                    },
-                    "cursor": {"type": "string"},
+            inputs={
+                "since": {"description": "The cursor this action returned last time (opaque); omit on the first call."},
+                "limit": {"default": DEFAULT_LIMIT},
+                "kinds": {
+                    "items": {"type": "string", "enum": list(KINDS)},
+                    "description": "comment, reply, mention. Facebook reports Page tags only by webhook, so that kind returns nothing.",
                 },
             },
-            cost_hint="free",
+            outputs={"items.post_id": {"type": "string"}, "items.kind": {"enum": [KIND_COMMENT, KIND_REPLY, KIND_MENTION]}},
         ),
-        ProviderAction(
-            key="reply",
+        social_action(
+            "reply",
+            network=NETWORK,
             label="Reply to a comment",
             description=(
                 "Marvin's shared social reply: a private reply (a Messenger message to the commenter, once per comment, within 7 days) "
                 "by default, or a public reply under the comment."
             ),
-            capability="social.reply",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "comment_id": {"type": "string"},
-                    "text": {"type": "string"},
-                    "private": {"type": "boolean", "default": True, "description": "true: Messenger the commenter; false: reply in the thread."},
-                    "dry_run": {
-                        "type": "boolean",
-                        "default": False,
-                        "description": "Check the reply and report what would be sent, sending nothing.",
-                    },
-                },
-                "required": ["comment_id", "text"],
-                "additionalProperties": False,
+            inputs={
+                "private": {"description": "true: Messenger the commenter; false: reply in the thread."},
+                "dry_run": {"description": "Check the reply and report what would be sent, sending nothing."},
             },
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "replied": {"type": "boolean"},
-                    "reply_id": {"type": ["string", "null"]},
-                    "private": {"type": "boolean"},
-                    "url": {"type": ["string", "null"]},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_reply": {"type": "object", "description": "A dry run only: what would be sent."},
-                },
-            },
-            cost_hint="free",
-            requires_approval=True,
+            outputs={"would_reply": {"description": "A dry run only: what would be sent."}},
         ),
-        ProviderAction(
-            key="like",
+        social_action(
+            "like",
+            network=NETWORK,
             label="Like a comment",
             description="Marvin's shared social like: like a comment under your Page's post, as the Page.",
-            capability="social.like",
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {"type": "string"}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            output_schema={
-                "type": "object",
-                "properties": {"liked": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}},
-            },
-            cost_hint="free",
         ),
-        ProviderAction(
-            key="hide",
+        social_action(
+            "hide",
+            network=NETWORK,
             label="Hide or unhide a comment",
             description="Marvin's shared social hide: hide a comment under your Page's post (or show it again).",
-            capability="social.hide",
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {"type": "string"}, "hidden": {"type": "boolean", "default": True}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            output_schema={
-                "type": "object",
-                "properties": {"hidden": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}},
-            },
-            cost_hint="free",
         ),
-        ProviderAction(
-            key="delete_comment",
+        social_action(
+            "delete_comment",
+            network=NETWORK,
             label="Delete a comment",
             description="Marvin's shared social delete: permanently delete a comment under your Page's post, or one of the Page's own replies.",
-            capability="social.delete_comment",
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {"type": "string"}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            output_schema={
-                "type": "object",
-                "properties": {"deleted": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}},
-            },
-            cost_hint="free",
-            requires_approval=True,
         ),
-        ProviderAction(
-            key="message",
+        social_action(
+            "message",
+            network=NETWORK,
             label="Send a Messenger message",
             description=(
                 "Marvin's shared social message: a Messenger message from the Page to a person, by their page-scoped id. Meta allows it "
                 "only within 24 hours of the person's last message to the Page. A handle alone can't be resolved, so it is refused."
             ),
-            capability="social.message",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "to": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string", "description": "The person's page-scoped id (PSID), e.g. a commenter's author id."},
-                            "handle": {"type": "string", "description": "Not enough on its own: Facebook can't resolve a name to a PSID."},
-                        },
-                        "additionalProperties": False,
-                    },
-                    "text": {"type": "string"},
-                    "dry_run": {"type": "boolean", "default": False, "description": "Check the message and report it, sending nothing."},
-                },
-                "required": ["to", "text"],
-                "additionalProperties": False,
+            inputs={
+                "to.id": {"description": "The person's page-scoped id (PSID), e.g. a commenter's author id."},
+                "to.handle": {"description": "Not enough on its own: Facebook can't resolve a name to a PSID."},
+                "dry_run": {"description": "Check the message and report it, sending nothing."},
             },
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "sent": {"type": "boolean"},
-                    "message_id": {"type": ["string", "null"]},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_send": {"type": "object", "description": "A dry run only: what would be sent."},
-                },
-            },
-            cost_hint="free",
-            requires_approval=True,
+            outputs={"would_send": {"description": "A dry run only: what would be sent."}},
         ),
-        ProviderAction(
-            key="inbox_items",
+        social_action(
+            "inbox_items",
+            network=NETWORK,
             label="Turn a webhook delivery into inbox items",
             description=(
                 "Marvin's shared social.inbox_items: Meta's webhook delivery (its body, as a workflow received it) turned into "
                 "Social inbox items — Marvin keeps them in this connection's inbox. For a webhook this integration didn't create; "
                 "its own webhook's deliveries reach the inbox without a step. Reads only the payload: nothing is sent."
             ),
-            capability="social.inbox_items",
-            input_schema={
-                "type": "object",
-                "properties": {"payload": {"type": "object", "description": "The delivery's body, e.g. ${event.payload}."}},
-                "required": ["payload"],
-                "additionalProperties": False,
-            },
-            output_schema={
-                "type": "object",
-                "properties": {"items": {"type": "array", "description": "Inbox items in Marvin's shared shape."}},
-            },
-            cost_hint="free",
+            inputs={"payload": {"description": "The delivery's body, e.g. ${event.payload}."}},
+            outputs={"items": {"description": "Inbox items in Marvin's shared shape."}},
         ),
     )
 
@@ -708,7 +538,7 @@ class FacebookProvider(IntegrationProvider):
             "author_id": str(author.get("id") or ""),
             "name": author.get("name") or "",
             "text": c.get("message") or "",
-            "timestamp": _parse_ts(c.get("created_time")),
+            "timestamp": parse_timestamp(c.get("created_time")),
             "parent_id": str((c.get("parent") or {}).get("id") or "") or None,
             "url": _absolute(c.get("permalink_url")),
         }
@@ -724,7 +554,7 @@ class FacebookProvider(IntegrationProvider):
             # The token goes with the request, so only Graph's own next-page links are followed.
             if not url.startswith(GRAPH_HOST) or seen_at is None:
                 return
-            if any((ts := _parse_ts(c.get("created_time"))) and ts < seen_at for c in page):
+            if any((ts := parse_timestamp(c.get("created_time"))) and ts < seen_at for c in page):
                 return
         ctx.logger.warning("facebook: over %d pages of new comments on one post; the oldest are not read", MAX_COMMENT_PAGES)
 
@@ -770,7 +600,7 @@ class FacebookProvider(IntegrationProvider):
     def _check_private_window(self, ctx: IntegrationContext, comment_id: str) -> None:
         """A private reply needs a comment under 7 days old that isn't the Page's own: refuse before sending."""
         comment = self._get_json(ctx, f"{self._base(ctx)}/{self._node(comment_id)}?fields=id,created_time,from")
-        ts = _parse_ts(comment.get("created_time"))
+        ts = parse_timestamp(comment.get("created_time"))
         if ts and datetime.now(UTC) - ts > timedelta(days=PRIVATE_REPLY_DAYS):
             raise _refuse(f"Facebook allows a private reply only within {PRIVATE_REPLY_DAYS} days of the comment; this one is older.")
         if str((comment.get("from") or {}).get("id") or "") == str(self._cfg(ctx).get("page_id") or "").strip():

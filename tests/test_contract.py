@@ -11,3 +11,6 @@ class TestFacebookContract(IntegrationContract):
     @pytest.fixture
     def provider(self):
         return FacebookProvider()
+
+    def test_declares_its_logo(self, provider):
+        assert provider.logo == "logo.png"

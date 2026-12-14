@@ -4,7 +4,7 @@ version = "0.7.0"
 description = "Facebook Page integration for Marvin: post text, links and photos to a Page, and read and answer its comments, with approval."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["marvin-integration-sdk>=0.19,<1"]
+dependencies = ["marvin-integration-sdk>=0.23,<1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.11"]
