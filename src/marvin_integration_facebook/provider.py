@@ -26,6 +26,8 @@ from urllib.parse import quote, urlencode
 from marvin_integration_sdk import (
     CATEGORY_DESTINATION,
     CredentialField,
+    ErrorPolicy,
+    Handle,
     IntegrationContext,
     IntegrationError,
     IntegrationProvider,
@@ -46,15 +48,17 @@ DEFAULT_RECENT = 10
 MAX_RECENT = 100
 DEFAULT_LOOKBACK_POSTS = 10
 COMMENTS_PAGE_SIZE = 50
+MAX_COMMENT_PAGES = 20  # per post and poll: 1000 comments
+GRAPH_HOST = "https://graph.facebook.com/"
 PRIVATE_REPLY_DAYS = 7  # Meta: a private reply goes out within 7 days of the comment (verify)
 MESSENGER_TEXT_MAX = 2000  # Messenger's limit for a message's text (verify)
 POST_FIELDS = "id,created_time,permalink_url"
 COMMENT_FIELDS = "id,message,created_time,from{id,name},permalink_url,parent{id}"
 ERROR_TEXT_LIMIT = 200
 
-# Error codes this provider raises (the SDK's IntegrationError.code). No error policy is declared: nothing is retried.
+# Error codes this provider raises (the SDK's IntegrationError.code); `error_policy` says which an admin is told about.
 CODE_UNSUPPORTED = "unsupported"  # what Facebook (or the contract) can't do: refused before any call
-CODE_AUTH = "auth_expired"  # the Page token is invalid or expired
+CODE_AUTH = "auth"  # the Page token is invalid or expired
 CODE_PERMISSION = "permission_denied"  # the token lacks a permission, or the app/Page is restricted
 CODE_RATE_LIMIT = "rate_limited"
 CODE_BLOCKED = "blocked"  # Facebook blocked the action (spam / policy)
@@ -110,12 +114,22 @@ def _parse_ts(value: str | None) -> datetime | None:
             return None
 
 
+_YES = ("true", "1", "yes", "y", "on")
+_NO = ("false", "0", "no", "n", "off")
+
+
 def _flag(value, default: bool) -> bool:
-    """A boolean argument. Workflow templates can hand over "false" as text, which bool() would read as true."""
+    """A yes/no argument. Workflow templates can hand over "false" as text, which bool() would read as true. Blank is "not
+    given" (``default``); any other word is refused, since guessing wrong can make a private message public."""
     if value is None:
         return default
     if isinstance(value, str):
-        return value.strip().lower() not in ("", "false", "0", "no", "off")
+        word = value.strip().lower()
+        if not word:
+            return default
+        if word in _YES or word in _NO:
+            return word in _YES
+        raise _refuse(f"{value!r} is not yes or no.")
     return bool(value)
 
 
@@ -133,6 +147,8 @@ class FacebookProvider(IntegrationProvider):
     category = CATEGORY_DESTINATION
     icon = "📘"
     logo = "logo.png"
+    # Nothing is retried (Meta's publishing has no idempotency key), but an admin hears of what needs them.
+    error_policy: ClassVar[ErrorPolicy] = {CODE_AUTH: Handle(notify=True), CODE_RATE_LIMIT: Handle(notify=True)}
     post_limits: ClassVar[dict] = {"max": 63206, "unit": "characters", "visible": 125, "links": "clickable"}
     """A Page post: Facebook's 63,206 characters, about 125 shown before "See more" on a phone; a link in it is clickable."""
     # Meta's webhooks, for an incoming webhook in Marvin: it checks the URL with a GET (hub.mode / hub.challenge /
@@ -512,10 +528,7 @@ class FacebookProvider(IntegrationProvider):
         return {"Authorization": f"Bearer {ctx.secret}"}
 
     def _get_json(self, ctx: IntegrationContext, url: str) -> dict:
-        resp = ctx.http.get(url, headers=self._auth(ctx))
-        if not resp.ok:
-            raise _graph_error(resp)
-        return resp.json()
+        return self._json_or_raise(ctx.http.get(url, headers=self._auth(ctx)))
 
     @staticmethod
     def _json_or_raise(resp: Response) -> dict:
@@ -523,8 +536,8 @@ class FacebookProvider(IntegrationProvider):
             raise _graph_error(resp)
         try:
             return resp.json() or {}
-        except ValueError:  # an empty or non-JSON body on a success status
-            return {}
+        except ValueError as e:  # a gateway's HTML page, say: not an answer, so not a success
+            raise IntegrationError(f"Facebook API error: HTTP {resp.status_code}: unreadable reply.", code=CODE_UNKNOWN) from e
 
     def _post_form(self, ctx: IntegrationContext, path: str, form: dict) -> dict:
         headers = {**self._auth(ctx), "Content-Type": "application/x-www-form-urlencoded"}
@@ -635,7 +648,7 @@ class FacebookProvider(IntegrationProvider):
 
     def _action_post(self, args: dict, ctx: IntegrationContext) -> dict:
         plan = self._plan(args)
-        if bool(args.get("dry_run", False)):
+        if _flag(args.get("dry_run"), False):
             return {"posted": False, "dry_run": True, "post_id": None, "url": None, "network": NETWORK, "would_post": plan}
         page = self._page(ctx)
 
@@ -700,7 +713,22 @@ class FacebookProvider(IntegrationProvider):
             "url": _absolute(c.get("permalink_url")),
         }
 
-    def _recent_comments(self, ctx: IntegrationContext) -> list[dict]:
+    def _comment_pages(self, ctx: IntegrationContext, url: str, seen_at: datetime | None):
+        """The comments at ``url``, newest first, following ``paging.next`` back to the newest one already handed out
+        (``seen_at``), so the cursor never moves past a comment that was not read. The first poll reads one page."""
+        for _ in range(MAX_COMMENT_PAGES):
+            data = self._get_json(ctx, url)
+            page = data.get("data") or []
+            yield from page
+            url = str((data.get("paging") or {}).get("next") or "")
+            # The token goes with the request, so only Graph's own next-page links are followed.
+            if not url.startswith(GRAPH_HOST) or seen_at is None:
+                return
+            if any((ts := _parse_ts(c.get("created_time"))) and ts < seen_at for c in page):
+                return
+        ctx.logger.warning("facebook: over %d pages of new comments on one post; the oldest are not read", MAX_COMMENT_PAGES)
+
+    def _recent_comments(self, ctx: IntegrationContext, seen_at: datetime | None = None) -> list[dict]:
         """Comments and replies on the Page's latest posts. ``filter=stream`` flattens a post's comments and their replies into
         one list (a reply carries its ``parent``), newest first so a busy post's first page still holds what is new."""
         base, rows = self._base(ctx), []
@@ -710,7 +738,7 @@ class FacebookProvider(IntegrationProvider):
             url = (
                 f"{base}/{self._node(post_id)}/comments?filter=stream&order=reverse_chronological&fields={COMMENT_FIELDS}&limit={COMMENTS_PAGE_SIZE}"
             )
-            rows.extend(self._comment_row(c, post_id, post_url) for c in self._get_json(ctx, url).get("data") or [])
+            rows.extend(self._comment_row(c, post_id, post_url) for c in self._comment_pages(ctx, url, seen_at))
         return rows
 
     def _action_comments(self, args: dict, ctx: IntegrationContext) -> dict:
@@ -727,13 +755,15 @@ class FacebookProvider(IntegrationProvider):
         if not wanted:
             raise _refuse("Facebook can't list mentions by polling; ask for comment or reply.")
         since = args.get("since") or None
+        seen_at = None
         if since:
             try:
-                decode_cursor(str(since))
+                newest, _ids = decode_cursor(str(since))
+                seen_at = datetime.fromisoformat(newest) if newest else None
             except ValueError as e:
                 raise IntegrationError(str(e), code="invalid_cursor") from e
 
-        items = [i for row in self._recent_comments(ctx) if (i := to_item(row)) and i["kind"] in wanted]
+        items = [i for row in self._recent_comments(ctx, seen_at) if (i := to_item(row)) and i["kind"] in wanted]
         page, cursor = page_after(items, str(since) if since else None, limit)
         return {"items": page, "cursor": cursor}
 

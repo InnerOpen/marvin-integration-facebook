@@ -88,9 +88,9 @@ returns `{ "posted": false, "dry_run": true, "post_id": null, "url": null, "netw
 What Facebook (or the contract) can't do is refused **before any call** with an `IntegrationError` (code `unsupported`,
 still a `ValueError`): empty text, more than 10 images, a non-https image URL, more `alt` entries than images, a `link`
 that isn't a URL. Failed calls raise an `IntegrationError` carrying Facebook's message and one of the codes
-`auth_expired` (190), `permission_denied` (10, 200–299), `rate_limited` (4, 17, 32, 341, 613), `blocked` (368),
-`invalid_request` (100) or `unknown`. No error policy is declared, so nothing is retried; if a multi-photo post fails
-after some photos were uploaded, those stay unpublished on the Page and are never shown.
+`auth` (190; `auth_expired` before), `permission_denied` (10, 200–299), `rate_limited` (4, 17, 32, 341, 613), `blocked` (368),
+`invalid_request` (100) or `unknown`. `auth` and `rate_limited` notify an admin; nothing is retried. If a multi-photo post
+fails after some photos were uploaded, those stay unpublished on the Page and are never shown.
 
 ### Shared engagement capabilities (0.2.0)
 

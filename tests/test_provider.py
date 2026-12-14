@@ -241,7 +241,7 @@ def test_an_unknown_action_is_not_implemented():
 
 @pytest.mark.parametrize(
     ("status", "graph_code", "code"),
-    [(400, 190, "auth_expired"), (403, 200, "permission_denied"), (403, 10, "permission_denied"), (400, 368, "blocked"), (400, 613, "rate_limited"),
+    [(400, 190, "auth"), (403, 200, "permission_denied"), (403, 10, "permission_denied"), (400, 368, "blocked"), (400, 613, "rate_limited"),
      (400, 100, "invalid_request"), (500, 2, "unknown")],
 )  # fmt: skip
 def test_a_graph_error_becomes_an_integration_error_with_a_code(status, graph_code, code):

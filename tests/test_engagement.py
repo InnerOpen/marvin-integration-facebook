@@ -232,7 +232,7 @@ def test_comments_graph_failure_raises_with_a_code():
     routes = {**ROUTES, f"/{PAGE}_1/comments": (400, {"error": {"message": "Expired", "code": 190}})}
     with pytest.raises(IntegrationError) as exc:
         _run("comments", http=_Http(routes))
-    assert exc.value.code == "auth_expired"
+    assert exc.value.code == "auth"
 
 
 def test_comments_skips_a_row_without_a_usable_timestamp():
@@ -517,3 +517,92 @@ def test_the_guide_covers_every_new_capability():
     for capability in (a.capability for a in FacebookProvider.actions if a.capability and a.capability != "social.post"):
         assert capability in guide
     assert "pages_messaging" in guide and "24 hours" in guide and "7 days" in guide
+
+
+# ── a busy post, unreadable replies, yes/no words ─────────────────────────
+
+
+def _comment(i, minutes_ago):
+    return {"id": f"c{i}", "message": "hi", "created_time": _ts(minutes_ago=minutes_ago), "from": {"id": f"u{i}", "name": "Fan"}}
+
+
+def test_comments_follow_the_next_page_back_to_the_cursor():
+    """More new comments than one page holds: the older ones must not be skipped by the cursor moving past them."""
+    cursor = encode_cursor(_iso(minutes_ago=100), ["c_old"])
+    routes = {
+        f"/{PAGE}/posts": {"data": [{"id": f"{PAGE}_1"}]},
+        "after=p2": {"data": [_comment(2, 20), _comment(1, 30), _comment(0, 200)], "paging": {"next": f"{BASE}/x?after=p3"}},
+        f"/{PAGE}_1/comments": {"data": [_comment(4, 5), _comment(3, 10)], "paging": {"next": f"{BASE}/{PAGE}_1/comments?after=p2"}},
+    }
+    http = _Http(routes)
+    out = _run("comments", {"since": cursor, "limit": 2}, http=http)
+    assert [i["id"] for i in out["items"]] == ["c1", "c2"]  # the oldest unread first, so nothing is left behind
+    assert not any("after=p3" in u for u in http.gets)  # a comment older than the cursor ends the paging
+    out = _run("comments", {"since": out["cursor"]}, http=_Http(routes))
+    assert [i["id"] for i in out["items"]] == ["c3", "c4"]
+
+
+def test_comments_never_send_the_token_to_another_host():
+    cursor = encode_cursor(_iso(minutes_ago=100), [])
+    routes = {
+        f"/{PAGE}/posts": {"data": [{"id": f"{PAGE}_1"}]},
+        f"/{PAGE}_1/comments": {"data": [_comment(1, 5)], "paging": {"next": "https://example.net/next"}},
+    }
+    http = _Http(routes)
+    _run("comments", {"since": cursor}, http=http)
+    assert not any("example.net" in u for u in http.gets)
+
+
+class _HtmlHttp(_Http):
+    """A proxy's HTML page with a 200."""
+
+    def get(self, url, *, headers=None, timeout=15):
+        self.gets.append(url)
+        return Response(status_code=200, content=b"<html>gateway</html>")
+
+    def post(self, url, *, json=None, data=None, headers=None, timeout=15):
+        return Response(status_code=200, content=b"<html>gateway</html>")
+
+    def delete(self, url, *, headers=None, timeout=15):
+        return Response(status_code=200, content=b"<html>gateway</html>")
+
+
+@pytest.mark.parametrize(
+    ("action", "args"),
+    [
+        ("comments", {}),
+        ("delete_comment", {"comment_id": "1_c1"}),
+        ("hide", {"comment_id": "1_c1"}),
+        ("like", {"comment_id": "1_c1"}),
+    ],
+)
+def test_an_unreadable_reply_is_a_failure_not_a_success(action, args):
+    with pytest.raises(IntegrationError, match="unreadable"):
+        _run(action, args, http=_HtmlHttp())
+
+
+@pytest.mark.parametrize("word", ["on", "y", "yes", "TRUE"])
+def test_a_private_reply_asked_for_in_words_stays_private(word):
+    out = _run("reply", {"comment_id": "1_c1", "text": "hi", "private": word, "dry_run": True}, http=_Http({"1_c1": {"id": "1_c1"}}))
+    assert out["private"] is True
+
+
+@pytest.mark.parametrize("name", ["private", "dry_run"])
+def test_a_word_that_is_neither_yes_nor_no_is_refused_before_any_call(name):
+    http = _Http()
+    with pytest.raises(IntegrationError, match="yes or no") as exc:
+        _run("reply", {"comment_id": "1_c1", "text": "hi", name: "maybe"}, http=http)
+    assert exc.value.code == "unsupported" and http.posts == []
+
+
+def test_a_blank_private_keeps_the_default():
+    out = _run("reply", {"comment_id": "1_c1", "text": "hi", "private": "", "dry_run": True}, http=_Http({"1_c1": {"id": "1_c1"}}))
+    assert out["private"] is True
+
+
+def test_an_expired_token_and_a_rate_limit_notify_an_admin():
+    from marvin_integration_sdk import resolve_policy
+
+    for code in ("auth", "rate_limited"):
+        handle = resolve_policy(FacebookProvider, "comments", code)
+        assert handle.notify and handle.retry is None

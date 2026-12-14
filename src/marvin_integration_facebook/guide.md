@@ -91,10 +91,10 @@ Facebook can fetch (an asset's public URL works); Facebook accepts JPEG, PNG, GI
 ## When it fails
 
 Facebook's own message is passed through, with its error code. The failure carries a code Marvin can read
-(`${error.code}`); nothing is retried automatically.
+(`${error.code}`); nothing is retried automatically. An admin is told about `auth` and `rate_limited`.
 
 - **"No Facebook Page access token configured."**: the credential is empty.
-- **`auth_expired`** (Graph code 190): the token is invalid or was revoked; make a new Page token.
+- **`auth`** (Graph code 190): the token is invalid or was revoked; make a new Page token.
 - **`permission_denied`** (codes 10, 200–299): the token lacks a permission (`pages_manage_posts` to post, or one of the
   engagement permissions above), the Page role was lost, or the app is not allowed to act (in Development mode only people
   with a role on the app can be reached).
