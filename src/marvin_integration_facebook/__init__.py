@@ -3,4 +3,4 @@
 from .provider import FacebookProvider
 
 __all__ = ["FacebookProvider"]
-__version__ = "0.8.0"
+__version__ = "0.9.0"
