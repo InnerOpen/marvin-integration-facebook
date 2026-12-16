@@ -302,21 +302,22 @@ def test_list_recent_posts_raises_the_graph_error():
 
 
 def test_check_ok_reads_the_page_with_the_token():
-    http = _FakeHttp(gets={f"/{PAGE}?fields=id,name": {"id": PAGE, "name": "Example"}})
+    http = _FakeHttp(gets={"/me?fields=id,name": {"id": PAGE, "name": "Example"}, f"/{PAGE}?fields=id,name": {"id": PAGE, "name": "Example"}})
     assert FacebookProvider().check(_ctx(http)) == ("ok", None)
-    assert http.get_log[0]["url"] == f"{BASE}/{PAGE}?fields=id,name" and http.get_log[0]["headers"]["Authorization"] == "Bearer fake-token"
+    assert [g["url"] for g in http.get_log] == [f"{BASE}/me?fields=id,name", f"{BASE}/{PAGE}?fields=id,name"]
+    assert all(g["headers"]["Authorization"] == "Bearer fake-token" for g in http.get_log)
 
 
 def test_check_reports_a_refused_token():
-    http = _FakeHttp(gets={f"/{PAGE}?fields=id,name": (400, {"error": {"message": "Error validating access token", "code": 190}})})
+    http = _FakeHttp(gets={"/me?fields=id,name": (400, {"error": {"message": "Error validating access token", "code": 190}})})
     status, message = FacebookProvider().check(_ctx(http))
     assert status == "error" and "HTTP 400" in message and "Error validating access token" in message and "fake-token" not in message
 
 
 def test_check_reports_a_token_for_another_page():
-    http = _FakeHttp(gets={f"/{PAGE}?fields=id,name": {"id": "999", "name": "Other"}})
+    http = _FakeHttp(gets={"/me?fields=id,name": {"id": "999", "name": "Other"}, f"/{PAGE}?fields=id,name": {"id": "999", "name": "Other"}})
     status, message = FacebookProvider().check(_ctx(http))
-    assert status == "error" and "999" in message
+    assert status == "error" and "999" in message and PAGE in message and "me/accounts" in message
 
 
 def test_check_reports_an_unreachable_graph():
@@ -330,3 +331,148 @@ def test_check_reports_an_unreachable_graph():
 def test_check_unconfigured_without_token_or_page():
     assert FacebookProvider().check(_ctx(token=None))[0] == "unconfigured"
     assert FacebookProvider().check(IntegrationContext(config={}, secret="t", http=_FakeHttp(), logger=_LOG))[0] == "unconfigured"
+
+
+# ── a user token instead of the Page token ───────────────────────────────────
+
+USER_TOKEN = "EAAuser-token-secret"
+PAGE_TOKEN = "EAApage-token-secret"
+USER_ID = "42"
+_WRONG_TYPE = {"error": {"message": "Invalid OAuth 2.0 Access Token", "code": 190, "error_subcode": 2069032}}
+
+
+class _TokenHttp(_FakeHttp):
+    """Graph as the real one answers: /me is whoever owns the token, /me/accounts lists the user's Pages, and the Page edges
+    refuse a user token with 190 / 2069032."""
+
+    def __init__(self, accounts=None, accounts_status=200, **kw):
+        super().__init__(**kw)
+        self.accounts = [{"id": PAGE, "access_token": PAGE_TOKEN}] if accounts is None else accounts
+        self.accounts_status = accounts_status
+        self.requests: list[tuple[str, str]] = []  # (method, bearer) of every call
+
+    def _bearer(self, headers):
+        return (headers or {})["Authorization"].removeprefix("Bearer ")
+
+    def get(self, url, *, headers=None, timeout=15):
+        bearer = self._bearer(headers)
+        self.requests.append(("GET " + url.removeprefix(BASE), bearer))
+        if "/me/accounts" in url:
+            if bearer != USER_TOKEN:
+                return Response(status_code=400, content=_dump({"error": {"message": "nonexisting field (accounts)", "code": 100}}))
+            if self.accounts_status != 200:
+                return Response(status_code=self.accounts_status, content=_dump({"error": {"message": "x", "code": 4}}))
+            return Response(status_code=200, content=_dump({"data": self.accounts}))
+        if "/me?" in url:
+            return Response(status_code=200, content=_dump({"id": USER_ID if bearer == USER_TOKEN else PAGE, "name": "N"}))
+        if bearer == USER_TOKEN:
+            return Response(status_code=400, content=_dump(_WRONG_TYPE))
+        return super().get(url, headers=headers, timeout=timeout)
+
+    def post(self, url, *, json=None, data=None, headers=None, timeout=15):
+        bearer = self._bearer(headers)
+        self.requests.append(("POST " + url.removeprefix(BASE), bearer))
+        if bearer == USER_TOKEN:
+            return Response(status_code=400, content=_dump(_WRONG_TYPE))
+        return super().post(url, json=json, data=data, headers=headers, timeout=timeout)
+
+
+@pytest.fixture(autouse=True)
+def _forget_derived_tokens():
+    from marvin_integration_facebook import provider
+
+    provider._PAGE_TOKENS.clear()
+    yield
+    provider._PAGE_TOKENS.clear()
+
+
+def test_check_a_page_token_is_untouched_by_the_user_token_handling():
+    http = _TokenHttp(gets={f"/{PAGE}?fields=id,name": {"id": PAGE}})
+    assert FacebookProvider().check(_ctx(http, token=PAGE_TOKEN)) == ("ok", None)
+    assert [r[0] for r in http.requests] == ["GET /me?fields=id,name", f"GET /{PAGE}?fields=id,name"]  # no /me/accounts
+
+
+def test_check_derives_the_page_token_from_a_user_token():
+    http = _TokenHttp(gets={f"/{PAGE}?fields=id,name": {"id": PAGE}})
+    assert FacebookProvider().check(_ctx(http, token=USER_TOKEN)) == ("ok", None)
+    # the Page itself is then read with the Page's own token
+    assert http.requests[-1] == (f"GET /{PAGE}?fields=id,name", PAGE_TOKEN)
+
+
+def test_check_rejects_a_user_token_whose_user_has_no_such_page():
+    http = _TokenHttp(accounts=[{"id": "7", "access_token": "EAAother"}], gets={f"/{PAGE}?fields=id,name": {"id": PAGE}})
+    status, message = FacebookProvider().check(_ctx(http, token=USER_TOKEN))
+    assert status == "error" and PAGE in message and "me/accounts" in message and "USER access token" in message
+    assert USER_TOKEN not in message and "EAAother" not in message
+
+
+def test_check_does_not_blame_the_token_when_the_page_list_is_rate_limited():
+    http = _TokenHttp(accounts_status=429)
+    status, message = FacebookProvider().check(_ctx(http, token=USER_TOKEN))
+    assert status == "error" and "USER access token" not in message and "code 4" in message
+
+
+def test_an_action_with_a_user_token_derives_the_page_token_and_retries():
+    http = _TokenHttp()
+    out = _post({"text": "hello"}, http, token=USER_TOKEN)
+    assert out["posted"] is True
+    assert [b for m, b in http.requests if m.startswith("POST")] == [USER_TOKEN, PAGE_TOKEN]
+    # the derived token is kept for the process: the next call goes straight out with it
+    http.requests.clear()
+    _post({"text": "again"}, http, token=USER_TOKEN)
+    assert [m.split(" ")[0] for m, _ in http.requests if "accounts" in m] == []
+    assert {b for m, b in http.requests if m.startswith("POST")} == {PAGE_TOKEN}
+
+
+def test_a_read_with_a_user_token_derives_the_page_token():
+    http = _TokenHttp(gets={f"/{PAGE}/posts": {"data": []}})
+    assert FacebookProvider().run_action("list_recent_posts", {}, _ctx(http, token=USER_TOKEN)) == {"posts": []}
+
+
+def test_an_action_with_a_user_token_and_no_such_page_fails_with_the_wrong_token_type():
+    http = _TokenHttp(accounts=[])
+    with pytest.raises(IntegrationError) as exc:
+        _post({"text": "hello"}, http, token=USER_TOKEN)
+    assert exc.value.code == "wrong_token_type" and PAGE in str(exc.value) and "me/accounts" in str(exc.value)
+    assert USER_TOKEN not in str(exc.value)
+    assert "wrong_token_type" in FacebookProvider.error_policy
+
+
+def test_a_page_token_costs_no_extra_call():
+    http = _TokenHttp()
+    _post({"text": "hello"}, http, token=PAGE_TOKEN)
+    assert [m for m, _ in http.requests if "/me" in m] == []
+    assert [b for _, b in http.requests] == [PAGE_TOKEN] * len(http.requests)
+
+
+def test_no_token_ever_reaches_a_log_or_an_error(caplog):
+    http = _TokenHttp()
+    with caplog.at_level(logging.DEBUG):
+        _post({"text": "hello"}, http, token=USER_TOKEN)
+        FacebookProvider().check(_ctx(http, token=USER_TOKEN))
+        from marvin_integration_facebook import provider
+
+        provider._PAGE_TOKENS.clear()
+        with pytest.raises(IntegrationError) as exc:
+            _post({"text": "hello"}, _TokenHttp(accounts=[]), token=USER_TOKEN)
+    text = caplog.text + str(exc.value)
+    assert PAGE_TOKEN not in text and USER_TOKEN not in text
+
+
+def test_a_derived_token_that_stops_working_is_dropped_and_derived_again():
+    http = _TokenHttp()
+    _post({"text": "hello"}, http, token=USER_TOKEN)  # derives PAGE_TOKEN and caches it
+    from marvin_integration_facebook import provider
+
+    (key,) = provider._PAGE_TOKENS
+    provider._PAGE_TOKENS[key] = "EAAstale"  # the cached token is now refused (190, any subcode)
+
+    class _Stale(_TokenHttp):
+        def post(self, url, *, json=None, data=None, headers=None, timeout=15):
+            if self._bearer(headers) == "EAAstale":
+                return Response(status_code=400, content=_dump({"error": {"message": "expired", "code": 190, "error_subcode": 463}}))
+            return super().post(url, json=json, data=data, headers=headers, timeout=timeout)
+
+    stale = _Stale()
+    assert _post({"text": "again"}, stale, token=USER_TOKEN)["posted"] is True
+    assert provider._PAGE_TOKENS[key] == PAGE_TOKEN

@@ -13,7 +13,11 @@ engagement capabilities below). It cannot post to a personal profile or a group,
    delete) and `pages_messaging` (private replies and messages). Note the Page's numeric **Page ID**. The README
    walks through it.
 2. In Marvin: **Settings → Integrations → Facebook Page → Configure**. Paste the token as the **Page access token**, set
-   **Page ID**. Save: the card should turn `ok` (Marvin reads the Page with the token and checks the id matches).
+   **Page ID**. Save: the card should turn `ok` (Marvin checks that the token is the Page's own and that the id matches).
+   It must be the **Page's own** token, not your user token: with a user token run `GET me/accounts` and take the
+   `access_token` of your Page (the entry whose `id` is the Page ID). If you save a user token by mistake, Marvin
+   looks the Page's token up for you with `me/accounts` (needs `pages_show_list`) and keeps it in memory only; if your
+   user has no such Page the card shows an error naming the Page ID.
 3. Optional: **Graph API version** (default `v22.0`) and **Posts to scan** (how many recent posts to check for comments,
    default 10).
 
@@ -98,6 +102,9 @@ Facebook's own message is passed through, with its error code. The failure carri
 - **`permission_denied`** (codes 10, 200–299): the token lacks a permission (`pages_manage_posts` to post, or one of the
   engagement permissions above), the Page role was lost, or the app is not allowed to act (in Development mode only people
   with a role on the app can be reached).
+- **`wrong_token_type`** (Graph code 190, subcode 2069032, or the card's check): the credential is a user token (or another
+  Page's token) and no token for this Page could be found with `me/accounts`. Run `GET me/accounts` with it and paste
+  the `access_token` of your Page. An admin is told.
 - **`rate_limited`** (codes 4, 17, 32, 341, 613): too many calls; wait.
 - **`blocked`** (code 368): Facebook blocked the post as spam or policy; nothing was posted.
 - **`unsupported`**: this plugin refused the request before calling Facebook (see the list under *Post*; a private reply
