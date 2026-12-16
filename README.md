@@ -57,7 +57,12 @@ paste a real value, and none of it belongs in a repo.
    A Page token obtained from a **long-lived user token** does not expire (*verify* in the token debugger: `GET
    /debug_token?input_token=…` should show `expires_at: 0`). Take the Page's `id` (the **Page ID**) and its `access_token`.
 5. **In Marvin:** **Settings → Integrations → Facebook Page → Configure**: paste the Page token as **Page access token**,
-   set **Page ID**, save. The card should turn `ok`: Marvin reads the Page with the token and checks that the id matches.
+   set **Page ID**, save. The card should turn `ok`: Marvin checks that the token is the Page's own and that the id matches.
+   It must be the Page's own token, not the user token from step 4: take the `access_token` from the `me/accounts` row whose
+   `id` is the Page ID. (A user token can read the Page's name, but Facebook refuses it for posts and comments with
+   `Invalid OAuth 2.0 Access Token`, code 190, subcode 2069032.) If you paste a user token anyway, Marvin calls `me/accounts` with
+   it (needs `pages_show_list`), picks the Page whose id matches, and uses that Page token, kept in memory only for the process (never
+   logged or stored); if the user has no such Page the card shows `wrong_token_type`.
    Keep `$APP_SECRET` and the tokens in a password manager or shell variables; never in notes or commits.
 
 ## Credential, config & actions
@@ -66,7 +71,7 @@ paste a real value, and none of it belongs in a repo.
 |---|---|
 | **Credential** | `page_access_token`: the long-lived Page token, sent as `Authorization: Bearer` (never in a URL) |
 | **Config** | `page_id` (required, numeric), `api_version` (`v22.0`), `lookback_posts` (10: recent posts scanned for comments) |
-| **Health** | `GET /{page_id}?fields=id,name` with the token; an id that differs from `page_id` is an error |
+| **Health** | `GET /me` (a Page token answers with the Page; a user token is traded for the Page's token via `GET /me/accounts`, or fails as `wrong_token_type`), then `GET /{page_id}?fields=id,name`; an id that differs from `page_id` is an error |
 | **Action** | `post`: the `social.post` capability, approval-gated (below) |
 | **Action** | `list_recent_posts`: `{ "limit"?: 1–100 (10) }` → `{ "posts": [{ post_id, message, created_time, url }] }`. A read; no approval |
 | **Actions** | `comments`, `reply`, `like`, `hide`, `delete_comment`, `message`: the shared engagement capabilities (below) |
@@ -89,7 +94,7 @@ What Facebook (or the contract) can't do is refused **before any call** with an 
 still a `ValueError`): empty text, more than 10 images, a non-https image URL, more `alt` entries than images, a `link`
 that isn't a URL. Failed calls raise an `IntegrationError` carrying Facebook's message and one of the codes
 `auth` (190; `auth_expired` before), `permission_denied` (10, 200–299), `rate_limited` (4, 17, 32, 341, 613), `blocked` (368),
-`invalid_request` (100) or `unknown`. `auth` and `rate_limited` notify an admin; nothing is retried. If a multi-photo post
+`wrong_token_type` (190 / subcode 2069032: a user token with no Page token to derive), `invalid_request` (100) or `unknown`. `auth`, `rate_limited` and `wrong_token_type` notify an admin; nothing is retried. If a multi-photo post
 fails after some photos were uploaded, those stay unpublished on the Page and are never shown.
 
 ### Shared engagement capabilities (0.2.0)

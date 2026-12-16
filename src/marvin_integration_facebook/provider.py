@@ -18,6 +18,7 @@ message is allowed only within 24 hours of the person's last message to the Page
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -65,6 +66,7 @@ CODE_PERMISSION = "permission_denied"  # the token lacks a permission, or the ap
 CODE_RATE_LIMIT = "rate_limited"
 CODE_BLOCKED = "blocked"  # Facebook blocked the action (spam / policy)
 CODE_REQUEST = "invalid_request"
+CODE_WRONG_TOKEN = "wrong_token_type"  # a USER access token was saved where the Page's own access token belongs
 CODE_UNKNOWN = "unknown"
 
 # Graph error `code` → ours (https://developers.facebook.com/docs/graph-api/guides/error-handling — verify for new versions).
@@ -72,7 +74,26 @@ _GRAPH_CODES = {190: CODE_AUTH, 102: CODE_AUTH, 10: CODE_PERMISSION, 368: CODE_B
 _RATE_LIMIT_CODES = {4, 17, 32, 341, 613}
 # Graph `error_subcode`s that are a permanent "not allowed now", not a missing permission (verify against Meta's Messenger docs):
 # 2018278 is a message sent outside the 24-hour window. The engine skips `unsupported` without retrying.
-_SUBCODES = {2018278: CODE_UNSUPPORTED}
+# 2069032 is a USER token used on a Page edge (code 190, "Invalid OAuth 2.0 Access Token"): the Page's own token is needed.
+_SUBCODES = {2018278: CODE_UNSUPPORTED, 2069032: CODE_WRONG_TOKEN}
+ACCOUNTS_PAGE_SIZE = 100
+MAX_ACCOUNT_PAGES = 10
+
+# Page tokens derived from a USER token (`GET /me/accounts`), in memory for the process only, keyed by a hash of the credential
+# they came from. Never logged, stored or returned.
+_PAGE_TOKENS: dict[str, str] = {}
+
+
+def _credential_key(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _wrong_token(page_id: str) -> IntegrationError:
+    return IntegrationError(
+        "This looks like a USER access token (or the token of another Page). Marvin needs the access token of the Page itself: with this "
+        f"token run GET me/accounts and use the access_token of your Page (the entry whose id is {page_id}).",
+        code=CODE_WRONG_TOKEN,
+    )
 
 
 def _graph_error(resp: Response) -> IntegrationError:
@@ -121,7 +142,11 @@ class FacebookProvider(IntegrationProvider):
     icon = "📘"
     logo = "logo.png"
     # Nothing is retried (Meta's publishing has no idempotency key), but an admin hears of what needs them.
-    error_policy: ClassVar[ErrorPolicy] = {CODE_AUTH: Handle(notify=True), CODE_RATE_LIMIT: Handle(notify=True)}
+    error_policy: ClassVar[ErrorPolicy] = {
+        CODE_AUTH: Handle(notify=True),
+        CODE_RATE_LIMIT: Handle(notify=True),
+        CODE_WRONG_TOKEN: Handle(notify=True),
+    }
     post_limits: ClassVar[dict] = {"max": 63206, "unit": "characters", "visible": 125, "links": "clickable"}
     """A Page post: Facebook's 63,206 characters, about 125 shown before "See more" on a phone; a link in it is clickable."""
     # Meta's webhooks, for an incoming webhook in Marvin: it checks the URL with a GET (hub.mode / hub.challenge /
@@ -355,10 +380,59 @@ class FacebookProvider(IntegrationProvider):
 
     @staticmethod
     def _auth(ctx: IntegrationContext) -> dict[str, str]:
-        return {"Authorization": f"Bearer {ctx.secret}"}
+        """The Bearer header: the Page token derived from a saved user token if there is one, else the credential itself."""
+        return {"Authorization": f"Bearer {_PAGE_TOKENS.get(_credential_key(ctx.secret), ctx.secret)}"}
+
+    def _accounts(self, ctx: IntegrationContext) -> list[dict] | None:
+        """The Pages the credential's user manages (``GET /me/accounts``), or None when the credential cannot list any (a Page token)."""
+        rows: list[dict] = []
+        after = ""
+        for _ in range(MAX_ACCOUNT_PAGES):
+            url = f"{self._base(ctx)}/me/accounts?fields=id,access_token&limit={ACCOUNTS_PAGE_SIZE}{after}"
+            resp = ctx.http.get(url, headers={"Authorization": f"Bearer {ctx.secret}"})
+            if not resp.ok:
+                error = _graph_error(resp)
+                if error.code == CODE_RATE_LIMIT or resp.status_code >= 500:  # a hiccup, not an answer about the token
+                    raise error
+                return None
+            data = resp.json() or {}
+            rows += data.get("data") or []
+            cursor = ((data.get("paging") or {}).get("cursors") or {}).get("after")
+            if not (data.get("paging") or {}).get("next") or not cursor:
+                break
+            after = f"&after={quote(str(cursor), safe='')}"
+        return rows
+
+    def _derive_page_token(self, ctx: IntegrationContext) -> str:
+        """Swap a saved USER token for the Page's own token (``/me/accounts``) and remember it for the process.
+        Raises ``wrong_token_type`` when the credential can't provide one."""
+        page_id = str(self._cfg(ctx).get("page_id") or "").strip()
+        token = next((str(r.get("access_token") or "") for r in self._accounts(ctx) or [] if str(r.get("id") or "") == page_id), "")
+        if not token:
+            raise _wrong_token(page_id)
+        _PAGE_TOKENS[_credential_key(ctx.secret)] = token
+        return token
+
+    def _send(self, ctx: IntegrationContext, method: str, url: str, **kwargs) -> Response:
+        """One Graph call. If Facebook refuses the token as a user token (or a derived Page token has stopped working),
+        derive the Page token from the user token and send it once more: a refused call changed nothing, so it is safe to repeat."""
+        extra = kwargs.pop("headers", None) or {}
+
+        def go() -> Response:
+            return getattr(ctx.http, method)(url, headers={**self._auth(ctx), **extra}, **kwargs)
+
+        resp = go()
+        if resp.ok:
+            return resp
+        code = _graph_error(resp).code
+        if code != CODE_WRONG_TOKEN and not (code == CODE_AUTH and _credential_key(ctx.secret) in _PAGE_TOKENS):
+            return resp
+        _PAGE_TOKENS.pop(_credential_key(ctx.secret), None)
+        self._derive_page_token(ctx)
+        return go()
 
     def _get_json(self, ctx: IntegrationContext, url: str) -> dict:
-        return self._json_or_raise(ctx.http.get(url, headers=self._auth(ctx)))
+        return self._json_or_raise(self._send(ctx, "get", url))
 
     @staticmethod
     def _json_or_raise(resp: Response) -> dict:
@@ -370,12 +444,14 @@ class FacebookProvider(IntegrationProvider):
             raise IntegrationError(f"Facebook API error: HTTP {resp.status_code}: unreadable reply.", code=CODE_UNKNOWN) from e
 
     def _post_form(self, ctx: IntegrationContext, path: str, form: dict) -> dict:
-        headers = {**self._auth(ctx), "Content-Type": "application/x-www-form-urlencoded"}
-        return self._json_or_raise(ctx.http.post(f"{self._base(ctx)}/{path}", data=urlencode(form).encode(), headers=headers))
+        resp = self._send(
+            ctx, "post", f"{self._base(ctx)}/{path}", data=urlencode(form).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"}
+        )
+        return self._json_or_raise(resp)
 
     def _send_message(self, ctx: IntegrationContext, body: dict) -> dict:
         """Messenger's Send API: ``POST /{page}/messages`` (JSON), needs pages_messaging."""
-        return self._json_or_raise(ctx.http.post(f"{self._base(ctx)}/{self._page(ctx)}/messages", json=body, headers=self._auth(ctx)))
+        return self._json_or_raise(self._send(ctx, "post", f"{self._base(ctx)}/{self._page(ctx)}/messages", json=body))
 
     # ---- lifecycle --------------------------------------------------------------------------
 
@@ -386,6 +462,19 @@ class FacebookProvider(IntegrationProvider):
         if not page_id:
             return ("unconfigured", "Missing Page ID.")
         try:
+            # Whose token is it? A Page token answers /me with the Page; a USER token (which can read the Page node, so would pass the
+            # check below but then fail on posts and comments) answers with the user: trade it for the Page's own token.
+            me = ctx.http.get(f"{self._base(ctx)}/me?fields=id,name", headers={"Authorization": f"Bearer {ctx.secret}"})
+            if not me.ok:
+                return ("error", str(_graph_error(me)))
+            me_id = str((me.json() or {}).get("id") or "")
+            if page_id.isdigit() and me_id and me_id != page_id:
+                try:
+                    self._derive_page_token(ctx)
+                except IntegrationError as e:
+                    if e.code != CODE_WRONG_TOKEN:
+                        raise
+                    return ("error", f"The token identifies {me_id}, not Page {page_id}. {e}")
             resp = ctx.http.get(f"{self._base(ctx)}/{quote(page_id, safe='')}?fields=id,name", headers=self._auth(ctx))
         except Exception as e:  # noqa: BLE001
             return ("error", str(e))
@@ -646,7 +735,7 @@ class FacebookProvider(IntegrationProvider):
     def _action_delete_comment(self, args: dict, ctx: IntegrationContext) -> dict:
         """The `social.delete_comment` capability: delete a comment under the Page's post (or the Page's own reply)."""
         comment_id = self._id_arg(args, "comment_id", "delete_comment")
-        data = self._json_or_raise(ctx.http.delete(f"{self._base(ctx)}/{self._node(comment_id)}", headers=self._auth(ctx)))
+        data = self._json_or_raise(self._send(ctx, "delete", f"{self._base(ctx)}/{self._node(comment_id)}"))
         if data.get("success") is False:
             raise IntegrationError("Facebook did not delete the comment.", code=CODE_UNKNOWN)
         return {"deleted": True, "network": NETWORK}
